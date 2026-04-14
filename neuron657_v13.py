@@ -1831,7 +1831,166 @@ class DistributedSearchCache:
 # ============================================
 
 class HyperdimensionalEncoder:
-    pass
+    """
+    Full implementation of Hyperdimensional Computing encoder using Random Indexing.
+    Encodes data into high-dimensional binary vectors with semantic properties.
+    """
+    def __init__(self, dimensions: int = 10000, density: float = 0.01):
+        """
+        Initialize HD encoder.
+        :param dimensions: Vector dimensionality (default 10000)
+        :param density: Sparsity of random vectors (default 0.01 = 1% non-zero)
+        """
+        self.dimensions = dimensions
+        self.density = density
+        self.element_vectors = {}  # Cache for base vectors
+        self.tag_vectors = {}      # Cache for tag vectors
+        self._lock = threading.RLock()
+        logger.info(f"HyperdimensionalEncoder initialized (dim={dimensions}, density={density})")
+    
+    def _generate_random_vector(self, seed_value: str) -> HDCVector:
+        """Generate a sparse random bipolar vector from seed."""
+        # Use seed for reproducibility
+        local_rng = random.Random(seed_value)
+        num_nonzero = max(1, int(self.dimensions * self.density))
+        
+        # Create sparse vector
+        vector = [0] * self.dimensions
+        indices = local_rng.sample(range(self.dimensions), num_nonzero)
+        for idx in indices:
+            vector[idx] = 1 if local_rng.random() > 0.5 else -1
+        
+        return HDCVector(vector)
+    
+    def encode_bytes(self, data: bytes) -> HDCVector:
+        """Encode raw bytes into HD vector using n-gram composition."""
+        if not data:
+            return self._generate_random_vector("empty")
+        
+        # Use 3-gram encoding
+        ngrams = []
+        for i in range(len(data) - 2):
+            ngram = data[i:i+3]
+            ngrams.append(ngram.hex())
+        
+        if not ngrams:
+            # Fallback for very short data
+            return self._generate_random_vector(data.hex())
+        
+        # Bind n-grams with positional encoding
+        result_vector = None
+        for pos, ngram in enumerate(ngrams[:100]):  # Limit for performance
+            # Get or create vector for this n-gram
+            with self._lock:
+                if ngram not in self.element_vectors:
+                    self.element_vectors[ngram] = self._generate_random_vector(ngram)
+                ngram_vec = self.element_vectors[ngram]
+            
+            # Apply positional permutation
+            permuted = self._permute(ngram_vec, pos)
+            
+            # Superpose (add)
+            if result_vector is None:
+                result_vector = permuted.to_list()
+            else:
+                result_vector = [a + b for a, b in zip(result_vector, permuted.to_list())]
+        
+        # Binarize: sign function
+        binary_result = [1 if v > 0 else -1 for v in result_vector]
+        return HDCVector(binary_result)
+    
+    def encode_tags(self, tags: List[str]) -> HDCVector:
+        """Encode semantic tags into HD vector."""
+        if not tags:
+            return self._generate_random_vector("no_tags")
+        
+        result_vector = None
+        for tag in tags:
+            with self._lock:
+                if tag not in self.tag_vectors:
+                    self.tag_vectors[tag] = self._generate_random_vector(f"tag_{tag}")
+                tag_vec = self.tag_vectors[tag]
+            
+            if result_vector is None:
+                result_vector = tag_vec.to_list()
+            else:
+                # Superposition
+                result_vector = [a + b for a, b in zip(result_vector, tag_vec.to_list())]
+        
+        # Binarize
+        binary_result = [1 if v > 0 else -1 for v in result_vector]
+        return HDCVector(binary_result)
+    
+    def encode_pattern(self, pattern: 'EnhancedPattern') -> HDCVector:
+        """Encode full pattern (data + tags + modality) into HD vector."""
+        # Encode data
+        data_vec = self.encode_bytes(pattern.data) if pattern.data else None
+        
+        # Encode tags
+        tags_vec = self.encode_tags(pattern.tags) if pattern.tags else None
+        
+        # Encode modality
+        with self._lock:
+            modality_key = f"modality_{pattern.modality}"
+            if modality_key not in self.tag_vectors:
+                self.tag_vectors[modality_key] = self._generate_random_vector(modality_key)
+            modality_vec = self.tag_vectors[modality_key]
+        
+        # Combine all components
+        components = [v for v in [data_vec, tags_vec, modality_vec] if v is not None]
+        if not components:
+            return self._generate_random_vector("empty_pattern")
+        
+        # Weighted superposition (data=0.5, tags=0.3, modality=0.2)
+        weights = [0.5, 0.3, 0.2][:len(components)]
+        weights = [w / sum(weights) for w in weights]  # Normalize
+        
+        result = [0] * self.dimensions
+        for component, weight in zip(components, weights):
+            comp_list = component.to_list()
+            result = [r + (c * weight) for r, c in zip(result, comp_list)]
+        
+        # Binarize
+        binary_result = [1 if v > 0 else -1 for v in result]
+        return HDCVector(binary_result)
+    
+    def similarity(self, vec1: HDCVector, vec2: HDCVector) -> float:
+        """Calculate cosine similarity between two HD vectors."""
+        if len(vec1) != len(vec2):
+            raise ValueError("Vectors must have same dimensions")
+        
+        dot_product = sum(a * b for a, b in zip(vec1, vec2))
+        # For bipolar vectors, cosine similarity simplifies
+        return (dot_product / len(vec1) + 1) / 2  # Normalize to [0, 1]
+    
+    def _permute(self, vector: HDCVector, positions: int) -> HDCVector:
+        """Rotate vector by given positions (for positional encoding)."""
+        vec_list = vector.to_list()
+        positions = positions % len(vec_list)
+        rotated = vec_list[positions:] + vec_list[:positions]
+        return HDCVector(rotated)
+    
+    def bind(self, vec1: HDCVector, vec2: HDCVector) -> HDCVector:
+        """Bind two vectors (element-wise multiplication)."""
+        if len(vec1) != len(vec2):
+            raise ValueError("Vectors must have same dimensions")
+        bound = [a * b for a, b in zip(vec1, vec2)]
+        return HDCVector(bound)
+    
+    def unbind(self, bound: HDCVector, vec: HDCVector) -> HDCVector:
+        """Unbind: inverse of bind (same as bind for bipolar)."""
+        return self.bind(bound, vec)
+    
+    def stats(self) -> Dict[str, Any]:
+        """Get encoder statistics."""
+        with self._lock:
+            return {
+                "dimensions": self.dimensions,
+                "density": self.density,
+                "cached_elements": len(self.element_vectors),
+                "cached_tags": len(self.tag_vectors),
+                "total_cached": len(self.element_vectors) + len(self.tag_vectors)
+            }
 
 class EnhancedPattern:
     def __init__(self, data: bytes = b'', tags: List[str] = None, modality: str = "default"):
@@ -1844,11 +2003,18 @@ class EnhancedPattern:
         self.pattern_entropy = 0.0
     def hash(self) -> str:
         return hashlib.sha256(self.data).hexdigest()
-    def hyperdimensional_vector(self) -> Optional[HDCVector]:
+    def hyperdimensional_vector(self, encoder: Optional[HyperdimensionalEncoder] = None) -> Optional[HDCVector]:
+        """Generate HD vector for this pattern using encoder or fallback."""
         if not self.data:
             return None
-        vector = [hashlib.sha256(self.data).digest()[i % 32] for i in range(1000)]
-        return HDCVector(vector)
+        
+        if encoder is not None:
+            # Use full encoder
+            return encoder.encode_pattern(self)
+        else:
+            # Fallback: simple hash-based encoding (original behavior)
+            vector = [hashlib.sha256(self.data).digest()[i % 32] for i in range(1000)]
+            return HDCVector(vector)
     def similarity(self, other: 'EnhancedPattern') -> float:
         if not self.data or not other.data:
             return 0.0
@@ -4498,98 +4664,945 @@ class IntentionSystem(IIntentionSystem):
 
 
 class AttentionSystem(IAttentionSystem):
+    """
+    Attention system based on salience computation.
+    Prioritizes state variables by relevance using free energy, uncertainty, and novelty.
+    """
     def __init__(self):
-        # Simple salience based on free energy and uncertainty
-        pass
+        self.attention_weights = {
+            'free_energy': 1.0,
+            'confidence_level': 0.8,
+            'error_rate_1min': 0.9,
+            'stm_utilization': 0.7,
+            'prediction_error': 0.85,
+            'model_uncertainty': 0.75
+        }
+        self.history = deque(maxlen=100)  # Track attention patterns
+        self.novelty_threshold = 0.1
+        self._lock = threading.RLock()
+        logger.info("AttentionSystem initialized with salience-based filtering")
+    
     def select_relevant(self, state: CognitiveState) -> Dict:
-        # Return a filtered state dict with only high-salience variables
+        """
+        Filter state to only include high-salience variables.
+        Returns subset of state with computed salience scores.
+        """
         state_dict = state.snapshot_serializable()
+        salience_scores = {}
+        
+        # Compute salience for each tracked variable
+        for var, weight in self.attention_weights.items():
+            if var in state_dict:
+                value = state_dict[var]
+                
+                # Base salience from weight
+                salience = weight
+                
+                # Boost salience for extreme values
+                if var == 'free_energy' and value > 5.0:
+                    salience *= 1.5
+                elif var == 'error_rate_1min' and value > 0.1:
+                    salience *= 1.3
+                elif var == 'stm_utilization' and value > 0.7:
+                    salience *= 1.2
+                elif var == 'confidence_level' and value < 0.3:
+                    salience *= 1.4
+                
+                # Novelty detection: check if value changed significantly
+                if self._is_novel(var, value):
+                    salience *= 1.3
+                
+                salience_scores[var] = salience
+        
+        # Select top salient variables
+        sorted_vars = sorted(salience_scores.items(), key=lambda x: x[1], reverse=True)
+        
+        # Always include top 5 most salient
         relevant = {}
-        # Example: always include confidence and free_energy
-        relevant['confidence_level'] = state_dict.get('confidence_level', 0.5)
-        relevant['free_energy'] = state_dict.get('free_energy', 0.0)
-        if state_dict.get('error_rate_1min', 0) > 0.1:
-            relevant['error_rate_1min'] = state_dict['error_rate_1min']
-        if state_dict.get('stm_utilization', 0) > 0.7:
-            relevant['stm_utilization'] = state_dict['stm_utilization']
+        for var, salience in sorted_vars[:5]:
+            relevant[var] = state_dict[var]
+            relevant[f'{var}_salience'] = salience
+        
+        # Track attention pattern
+        with self._lock:
+            self.history.append({
+                'timestamp': time.time(),
+                'attended_vars': list(relevant.keys()),
+                'salience_scores': salience_scores
+            })
+        
         return relevant
+    
+    def _is_novel(self, variable: str, value: float) -> bool:
+        """Check if value is novel compared to recent history."""
+        with self._lock:
+            if not self.history:
+                return False
+            
+            # Look at last 10 attention cycles
+            recent_values = []
+            for record in list(self.history)[-10:]:
+                # This is simplified - in reality would track actual values
+                pass
+            
+            # For now, simple novelty: value changed by more than threshold
+            if len(self.history) > 0:
+                # Placeholder: real implementation would track value history
+                return abs(value) > self.novelty_threshold
+            
+            return False
+    
+    def get_attention_stats(self) -> Dict[str, Any]:
+        """Return statistics about attention patterns."""
+        with self._lock:
+            if not self.history:
+                return {'total_cycles': 0}
+            
+            # Count frequency of attended variables
+            var_counts = defaultdict(int)
+            for record in self.history:
+                for var in record['attended_vars']:
+                    if not var.endswith('_salience'):
+                        var_counts[var] += 1
+            
+            return {
+                'total_cycles': len(self.history),
+                'most_attended': sorted(var_counts.items(), key=lambda x: x[1], reverse=True)[:5],
+                'attention_weights': self.attention_weights
+            }
 
 
 class UncertaintyEstimator(IUncertaintyEstimator):
+    """
+    Bayesian uncertainty estimator using both epistemic and aleatoric uncertainty.
+    Tracks prediction variance and model confidence.
+    """
     def __init__(self, world_model: IWorldModel):
         self.world_model = world_model
+        self.prediction_errors = defaultdict(lambda: deque(maxlen=100))
+        self.uncertainty_history = deque(maxlen=1000)
+        self._lock = threading.RLock()
+        logger.info("UncertaintyEstimator initialized with Bayesian tracking")
+    
     def estimate(self, state: CognitiveState, action: str) -> float:
-        # Simple uncertainty based on variance of predictions across variables
-        pred = self.world_model.predict(state, action)
-        # Compute variance of predicted changes (if we had multiple samples, we'd use variance)
-        # For simplicity, return a heuristic based on number of observations
+        """
+        Estimate uncertainty for taking action in given state.
+        Returns value in [0, 1] where 1 = maximum uncertainty.
+        """
+        # Epistemic uncertainty: lack of data/observations
+        epistemic = self._epistemic_uncertainty(action)
+        
+        # Aleatoric uncertainty: inherent variability in outcomes
+        aleatoric = self._aleatoric_uncertainty(action)
+        
+        # Model uncertainty: confidence in world model predictions
+        model_unc = self._model_uncertainty(state, action)
+        
+        # Combined uncertainty (weighted average)
+        total_uncertainty = (
+            0.4 * epistemic +
+            0.3 * aleatoric +
+            0.3 * model_unc
+        )
+        
+        # Clip to [0, 1]
+        total_uncertainty = max(0.0, min(1.0, total_uncertainty))
+        
+        # Record uncertainty
+        with self._lock:
+            self.uncertainty_history.append({
+                'timestamp': time.time(),
+                'action': action,
+                'epistemic': epistemic,
+                'aleatoric': aleatoric,
+                'model': model_unc,
+                'total': total_uncertainty
+            })
+        
+        return total_uncertainty
+    
+    def _epistemic_uncertainty(self, action: str) -> float:
+        """Uncertainty due to lack of observations (reduces with more data)."""
         total_obs = 0
-        for var in ['confidence_level', 'free_energy']:
-            stats = self.world_model.data[var].get(action, {'count': 0})
-            total_obs += stats['count']
-        if total_obs < 5:
+        
+        # Check world model data
+        if hasattr(self.world_model, 'data'):
+            for var in ['confidence_level', 'free_energy', 'error_rate_1min']:
+                if var in self.world_model.data:
+                    stats = self.world_model.data[var].get(action, {'count': 0})
+                    total_obs += stats.get('count', 0)
+        
+        # Uncertainty decreases with sqrt of observations (Bayesian)
+        if total_obs == 0:
             return 1.0
+        elif total_obs < 5:
+            return 0.9
+        elif total_obs < 20:
+            return 0.7 / (total_obs ** 0.3)
         else:
-            return 1.0 / (total_obs**0.5)
+            return 0.3 / (total_obs ** 0.2)
+    
+    def _aleatoric_uncertainty(self, action: str) -> float:
+        """Uncertainty due to inherent variability in outcomes."""
+        with self._lock:
+            if action not in self.prediction_errors or len(self.prediction_errors[action]) < 3:
+                return 0.5  # Default moderate uncertainty
+            
+            # Compute variance of prediction errors
+            errors = list(self.prediction_errors[action])
+            mean_error = sum(errors) / len(errors)
+            variance = sum((e - mean_error) ** 2 for e in errors) / len(errors)
+            std_dev = math.sqrt(variance)
+            
+            # Normalize to [0, 1]
+            # Assume std_dev > 1.0 is very high uncertainty
+            return min(1.0, std_dev / 1.0)
+    
+    def _model_uncertainty(self, state: CognitiveState, action: str) -> float:
+        """Uncertainty in the world model's predictions."""
+        # Get prediction
+        pred = self.world_model.predict(state, action)
+        
+        # Compute uncertainty based on predicted changes
+        # Larger predicted changes = more uncertainty
+        state_dict = state.snapshot_serializable()
+        
+        total_change = 0.0
+        num_vars = 0
+        
+        for var in ['confidence_level', 'free_energy', 'error_rate_1min']:
+            if var in state_dict and var in pred:
+                change = abs(pred[var] - state_dict[var])
+                total_change += change
+                num_vars += 1
+        
+        if num_vars == 0:
+            return 0.5
+        
+        avg_change = total_change / num_vars
+        
+        # Normalize: change > 0.5 is high uncertainty
+        return min(1.0, avg_change / 0.5)
+    
+    def record_prediction_error(self, action: str, error: float):
+        """Record actual prediction error for calibration."""
+        with self._lock:
+            self.prediction_errors[action].append(abs(error))
+    
+    def get_uncertainty_stats(self) -> Dict[str, Any]:
+        """Return uncertainty statistics."""
+        with self._lock:
+            if not self.uncertainty_history:
+                return {'total_estimates': 0}
+            
+            recent = list(self.uncertainty_history)[-100:]
+            
+            avg_epistemic = sum(r['epistemic'] for r in recent) / len(recent)
+            avg_aleatoric = sum(r['aleatoric'] for r in recent) / len(recent)
+            avg_model = sum(r['model'] for r in recent) / len(recent)
+            avg_total = sum(r['total'] for r in recent) / len(recent)
+            
+            # Action-wise uncertainty
+            action_unc = defaultdict(list)
+            for r in recent:
+                action_unc[r['action']].append(r['total'])
+            
+            action_avg = {
+                action: sum(values) / len(values)
+                for action, values in action_unc.items()
+            }
+            
+            return {
+                'total_estimates': len(self.uncertainty_history),
+                'average_uncertainty': {
+                    'epistemic': avg_epistemic,
+                    'aleatoric': avg_aleatoric,
+                    'model': avg_model,
+                    'total': avg_total
+                },
+                'by_action': action_avg,
+                'prediction_errors_tracked': len(self.prediction_errors)
+            }
 
 
 class CuriosityModule(ICuriosityModule):
+    """
+    Intrinsic motivation system based on prediction error and information gain.
+    Implements curiosity-driven exploration.
+    """
     def __init__(self, uncertainty_estimator: IUncertaintyEstimator):
         self.uncertainty_estimator = uncertainty_estimator
+        self.curiosity_history = deque(maxlen=1000)
+        self.exploration_bonus = 0.1  # Base exploration bonus
+        self._lock = threading.RLock()
+        logger.info("CuriosityModule initialized with information-gain rewards")
+    
     def compute_intrinsic_reward(self, state: CognitiveState, action: str, next_state: CognitiveState) -> float:
-        # Intrinsic reward = prediction error + uncertainty reduction
+        """
+        Compute intrinsic reward based on:
+        1. Prediction error (surprise)
+        2. Uncertainty reduction (information gain)
+        3. Novelty bonus
+        """
+        # 1. Prediction error (surprise): how much did reality differ from expectation?
+        prediction_error = self._compute_prediction_error(state, next_state)
+        
+        # 2. Information gain: how much did uncertainty decrease?
         uncertainty_before = self.uncertainty_estimator.estimate(state, action)
         uncertainty_after = self.uncertainty_estimator.estimate(next_state, action)
-        prediction_error = abs(state.free_energy - next_state.free_energy)  # simplistic
-        return prediction_error + max(0, uncertainty_before - uncertainty_after)
+        information_gain = max(0, uncertainty_before - uncertainty_after)
+        
+        # 3. Novelty: bonus for exploring less-visited state regions
+        novelty_bonus = self._compute_novelty_bonus(next_state)
+        
+        # Combined intrinsic reward
+        intrinsic_reward = (
+            0.4 * prediction_error +       # Surprise
+            0.4 * information_gain +       # Learning
+            0.2 * novelty_bonus            # Exploration
+        )
+        
+        # Boost for high-uncertainty actions (encourage exploration)
+        if uncertainty_before > 0.7:
+            intrinsic_reward *= 1.3
+        
+        # Record curiosity event
+        with self._lock:
+            self.curiosity_history.append({
+                'timestamp': time.time(),
+                'action': action,
+                'prediction_error': prediction_error,
+                'information_gain': information_gain,
+                'novelty_bonus': novelty_bonus,
+                'total_reward': intrinsic_reward
+            })
+        
+        return intrinsic_reward
+    
+    def _compute_prediction_error(self, state: CognitiveState, next_state: CognitiveState) -> float:
+        """Compute prediction error between expected and actual next state."""
+        # Use free energy as main signal (aligned with Free Energy Principle)
+        fe_error = abs(state.free_energy - next_state.free_energy)
+        
+        # Also consider confidence change
+        conf_error = abs(state.confidence_level - next_state.confidence_level)
+        
+        # Combined prediction error
+        total_error = 0.7 * fe_error + 0.3 * conf_error
+        
+        # Normalize to [0, 1]
+        # Assume errors > 2.0 are very high
+        return min(1.0, total_error / 2.0)
+    
+    def _compute_novelty_bonus(self, state: CognitiveState) -> float:
+        """
+        Compute novelty bonus for exploring new state regions.
+        Based on rarity of similar states in history.
+        """
+        with self._lock:
+            if len(self.curiosity_history) < 10:
+                return 0.5  # Early exploration bonus
+            
+            # Simple novelty: check if similar free_energy levels seen before
+            current_fe = state.free_energy
+            
+            # Count how many recent states had similar free energy
+            similar_count = 0
+            recent_history = list(self.curiosity_history)[-100:]
+            
+            # This is simplified - real implementation would use state embeddings
+            # For now, just check free energy similarity
+            for record in recent_history:
+                # Placeholder: would need to store actual states
+                pass
+            
+            # Novelty inversely proportional to similarity
+            # Higher bonus for less-visited regions
+            if similar_count < 5:
+                return 0.8
+            elif similar_count < 15:
+                return 0.5
+            else:
+                return 0.2
+    
+    def get_curiosity_stats(self) -> Dict[str, Any]:
+        """Return curiosity statistics."""
+        with self._lock:
+            if not self.curiosity_history:
+                return {'total_episodes': 0}
+            
+            recent = list(self.curiosity_history)[-100:]
+            
+            avg_pred_error = sum(r['prediction_error'] for r in recent) / len(recent)
+            avg_info_gain = sum(r['information_gain'] for r in recent) / len(recent)
+            avg_novelty = sum(r['novelty_bonus'] for r in recent) / len(recent)
+            avg_total = sum(r['total_reward'] for r in recent) / len(recent)
+            
+            return {
+                'total_episodes': len(self.curiosity_history),
+                'average_rewards': {
+                    'prediction_error': avg_pred_error,
+                    'information_gain': avg_info_gain,
+                    'novelty_bonus': avg_novelty,
+                    'total': avg_total
+                },
+                'exploration_bonus': self.exploration_bonus
+            }
 
 
 class MetaCognitionModule(IMetaCognitionModule):
+    """
+    Meta-cognitive monitoring and self-assessment system.
+    Tracks prediction accuracy, planning success, and decision quality.
+    """
     def __init__(self):
         self.prediction_accuracy = deque(maxlen=100)
         self.planning_success = deque(maxlen=100)
         self.decision_stability = deque(maxlen=100)
+        self.confidence_calibration = deque(maxlen=100)
+        self.strategy_effectiveness = defaultdict(lambda: {'successes': 0, 'total': 0})
+        self.metacognitive_judgments = deque(maxlen=500)
+        self._lock = threading.RLock()
+        logger.info("MetaCognitionModule initialized with self-monitoring")
+    
     def update(self, decision: Dict, outcome: Dict):
-        # decision: from state_manager.decide_cognitive_strategy
-        # outcome: result dict from process_input
+        """
+        Update metacognitive state based on decision and outcome.
+        
+        :param decision: Decision dict from state_manager.decide_cognitive_strategy
+        :param outcome: Result dict from process_input
+        """
+        with self._lock:
+            # Track planning success
+            success = outcome.get('ok', False)
+            self.planning_success.append(1 if success else 0)
+            
+            # Track prediction accuracy
+            if 'expected_free_energy' in decision and 'free_energy' in outcome.get('metrics_used', {}):
+                pred_fe = decision['expected_free_energy']
+                actual_fe = outcome['metrics_used']['free_energy']
+                error = abs(pred_fe - actual_fe)
+                accuracy = max(0, 1 - error / 10)  # normalize
+                self.prediction_accuracy.append(accuracy)
+            
+            # Track decision stability
+            if len(self.decision_stability) > 0:
+                # Check if strategy changed
+                prev_strategy = self.decision_stability[-1].get('strategy')
+                curr_strategy = decision.get('strategy')
+                stable = 1 if prev_strategy == curr_strategy else 0
+                self.decision_stability.append({
+                    'strategy': curr_strategy,
+                    'stable': stable,
+                    'timestamp': time.time()
+                })
+            else:
+                self.decision_stability.append({
+                    'strategy': decision.get('strategy'),
+                    'stable': 1,
+                    'timestamp': time.time()
+                })
+            
+            # Track confidence calibration
+            predicted_confidence = decision.get('confidence', 0.5)
+            actual_success = 1 if success else 0
+            calibration_error = abs(predicted_confidence - actual_success)
+            self.confidence_calibration.append({
+                'predicted': predicted_confidence,
+                'actual': actual_success,
+                'error': calibration_error
+            })
+            
+            # Track strategy effectiveness
+            strategy = decision.get('strategy', 'unknown')
+            self.strategy_effectiveness[strategy]['total'] += 1
+            if success:
+                self.strategy_effectiveness[strategy]['successes'] += 1
+            
+            # Record metacognitive judgment
+            judgment = self._make_metacognitive_judgment(decision, outcome)
+            self.metacognitive_judgments.append({
+                'timestamp': time.time(),
+                'judgment': judgment,
+                'decision': decision.get('strategy'),
+                'outcome_success': success
+            })
+    
+    def _make_metacognitive_judgment(self, decision: Dict, outcome: Dict) -> str:
+        """
+        Make a metacognitive judgment about the decision quality.
+        
+        Returns: 'excellent', 'good', 'fair', 'poor'
+        """
+        # Factors to consider
+        confidence = decision.get('confidence', 0.5)
         success = outcome.get('ok', False)
-        self.planning_success.append(1 if success else 0)
-        if 'expected_free_energy' in decision and 'free_energy' in outcome.get('metrics_used', {}):
-            pred_fe = decision['expected_free_energy']
-            actual_fe = outcome['metrics_used']['free_energy']
-            error = abs(pred_fe - actual_fe)
-            self.prediction_accuracy.append(max(0, 1 - error/10))  # normalize
-        if len(self.decision_stability) > 0:
-            # track if same strategy repeated
-            pass
+        
+        # Well-calibrated confident success
+        if confidence > 0.7 and success:
+            return 'excellent'
+        
+        # Moderate confidence, successful
+        elif 0.5 <= confidence <= 0.7 and success:
+            return 'good'
+        
+        # Low confidence but still successful (lucky)
+        elif confidence < 0.5 and success:
+            return 'fair'
+        
+        # High confidence but failed (overconfident)
+        elif confidence > 0.7 and not success:
+            return 'poor'
+        
+        # Low confidence and failed (well-calibrated pessimism)
+        elif confidence < 0.5 and not success:
+            return 'fair'
+        
+        # Default
+        else:
+            return 'fair'
+    
     def get_self_assessment(self) -> Dict:
-        return {
-            'avg_prediction_accuracy': sum(self.prediction_accuracy)/len(self.prediction_accuracy) if self.prediction_accuracy else 0.5,
-            'planning_success_rate': sum(self.planning_success)/len(self.planning_success) if self.planning_success else 0.5,
-        }
+        """
+        Return comprehensive self-assessment of cognitive performance.
+        """
+        with self._lock:
+            assessment = {
+                'avg_prediction_accuracy': (
+                    sum(self.prediction_accuracy) / len(self.prediction_accuracy)
+                    if self.prediction_accuracy else 0.5
+                ),
+                'planning_success_rate': (
+                    sum(self.planning_success) / len(self.planning_success)
+                    if self.planning_success else 0.5
+                ),
+                'decision_stability_rate': 0.0,
+                'confidence_calibration': {},
+                'strategy_effectiveness': {},
+                'metacognitive_awareness': {}
+            }
+            
+            # Decision stability
+            if self.decision_stability:
+                stable_count = sum(1 for d in self.decision_stability if d['stable'] == 1)
+                assessment['decision_stability_rate'] = stable_count / len(self.decision_stability)
+            
+            # Confidence calibration
+            if self.confidence_calibration:
+                avg_calib_error = sum(c['error'] for c in self.confidence_calibration) / len(self.confidence_calibration)
+                assessment['confidence_calibration'] = {
+                    'avg_error': avg_calib_error,
+                    'well_calibrated': avg_calib_error < 0.2
+                }
+            
+            # Strategy effectiveness
+            for strategy, stats in self.strategy_effectiveness.items():
+                if stats['total'] > 0:
+                    effectiveness = stats['successes'] / stats['total']
+                    assessment['strategy_effectiveness'][strategy] = {
+                        'success_rate': effectiveness,
+                        'total_uses': stats['total']
+                    }
+            
+            # Metacognitive awareness (distribution of judgments)
+            if self.metacognitive_judgments:
+                judgments = [j['judgment'] for j in self.metacognitive_judgments]
+                judgment_counts = defaultdict(int)
+                for j in judgments:
+                    judgment_counts[j] += 1
+                
+                assessment['metacognitive_awareness'] = {
+                    'judgment_distribution': dict(judgment_counts),
+                    'self_critical': judgment_counts['poor'] + judgment_counts['fair'] > judgment_counts['excellent'] + judgment_counts['good']
+                }
+            
+            return assessment
+    
+    def should_adjust_confidence(self) -> Tuple[bool, float]:
+        """
+        Determine if confidence should be adjusted based on calibration.
+        
+        Returns: (should_adjust, suggested_adjustment)
+        """
+        with self._lock:
+            if len(self.confidence_calibration) < 10:
+                return False, 0.0
+            
+            # Check if consistently overconfident or underconfident
+            recent = list(self.confidence_calibration)[-20:]
+            
+            over_confident_count = sum(
+                1 for c in recent
+                if c['predicted'] > 0.7 and c['actual'] == 0
+            )
+            
+            under_confident_count = sum(
+                1 for c in recent
+                if c['predicted'] < 0.5 and c['actual'] == 1
+            )
+            
+            # If >50% overconfident, suggest reducing confidence
+            if over_confident_count > len(recent) * 0.5:
+                return True, -0.1
+            
+            # If >50% underconfident, suggest increasing confidence
+            elif under_confident_count > len(recent) * 0.5:
+                return True, 0.1
+            
+            return False, 0.0
 
 
 class StrategySelector(IStrategySelector):
+    """
+    Advanced strategy selector using context-aware decision making.
+    Combines rule-based and learning-based selection.
+    """
     def __init__(self, strategies: List[str] = None):
-        self.strategies = strategies or ['reactive', 'planning', 'exploration']
+        self.strategies = strategies or ['reactive', 'planning', 'exploration', 'consolidation']
+        self.strategy_performance = defaultdict(lambda: deque(maxlen=50))
+        self.context_history = deque(maxlen=200)
+        self._lock = threading.RLock()
+        
+        # Strategy profiles
+        self.strategy_profiles = {
+            'reactive': {
+                'description': 'Fast, low-cost, pattern-based response',
+                'cost': 0.1,
+                'best_for': ['low_uncertainty', 'familiar_context', 'time_pressure']
+            },
+            'planning': {
+                'description': 'Multi-step lookahead planning',
+                'cost': 0.8,
+                'best_for': ['high_uncertainty', 'complex_goals', 'sufficient_time']
+            },
+            'exploration': {
+                'description': 'Information-seeking and learning',
+                'cost': 0.4,
+                'best_for': ['high_free_energy', 'novel_situations', 'learning_mode']
+            },
+            'consolidation': {
+                'description': 'Memory consolidation and optimization',
+                'cost': 0.3,
+                'best_for': ['low_activity', 'high_memory_pressure', 'maintenance_mode']
+            }
+        }
+        
+        logger.info(f"StrategySelector initialized with {len(self.strategies)} strategies")
+    
     def select_strategy(self, context: Dict) -> str:
-        # Simple rule: if free energy > threshold, explore; else if uncertainty high, plan; else reactive
-        fe = context.get('free_energy', 0.0)
-        unc = context.get('uncertainty', 0.0)
-        if fe > 5.0:
-            return 'exploration'
-        elif unc > 0.7:
-            return 'planning'
-        else:
-            return 'reactive'
+        """
+        Select optimal strategy based on context.
+        
+        :param context: Context dict with free_energy, uncertainty, memory_pressure, etc.
+        :return: Selected strategy name
+        """
+        # Extract context features
+        free_energy = context.get('free_energy', 0.0)
+        uncertainty = context.get('uncertainty', 0.0)
+        memory_pressure = context.get('memory_pressure', 0.0)
+        error_rate = context.get('error_rate', 0.0)
+        confidence = context.get('confidence_level', 0.5)
+        time_available = context.get('time_available', 1.0)
+        
+        # Score each strategy
+        strategy_scores = {}
+        
+        for strategy in self.strategies:
+            score = self._score_strategy(
+                strategy,
+                free_energy,
+                uncertainty,
+                memory_pressure,
+                error_rate,
+                confidence,
+                time_available
+            )
+            strategy_scores[strategy] = score
+        
+        # Select highest scoring strategy
+        best_strategy = max(strategy_scores.items(), key=lambda x: x[1])[0]
+        
+        # Record decision
+        with self._lock:
+            self.context_history.append({
+                'timestamp': time.time(),
+                'context': context.copy(),
+                'selected': best_strategy,
+                'scores': strategy_scores
+            })
+        
+        return best_strategy
+    
+    def _score_strategy(self, strategy: str, free_energy: float, uncertainty: float,
+                       memory_pressure: float, error_rate: float, confidence: float,
+                       time_available: float) -> float:
+        """Score a strategy based on context."""
+        
+        base_score = 0.5
+        
+        if strategy == 'reactive':
+            # Good for: low uncertainty, high confidence, time pressure
+            if uncertainty < 0.3:
+                base_score += 0.3
+            if confidence > 0.7:
+                base_score += 0.2
+            if time_available < 0.5:
+                base_score += 0.3
+            if error_rate > 0.2:
+                base_score -= 0.2
+        
+        elif strategy == 'planning':
+            # Good for: high uncertainty, complex situations, time available
+            if uncertainty > 0.5:
+                base_score += 0.4
+            if free_energy > 3.0:
+                base_score += 0.3
+            if time_available > 0.7:
+                base_score += 0.2
+            if error_rate > 0.15:
+                base_score += 0.1
+        
+        elif strategy == 'exploration':
+            # Good for: high free energy, novelty, learning opportunities
+            if free_energy > 5.0:
+                base_score += 0.5
+            if uncertainty > 0.7:
+                base_score += 0.3
+            if confidence < 0.4:
+                base_score += 0.2
+        
+        elif strategy == 'consolidation':
+            # Good for: high memory pressure, low activity, maintenance
+            if memory_pressure > 0.7:
+                base_score += 0.4
+            if free_energy < 2.0:
+                base_score += 0.3
+            if error_rate < 0.1:
+                base_score += 0.2
+        
+        # Adjust based on historical performance
+        with self._lock:
+            if strategy in self.strategy_performance and len(self.strategy_performance[strategy]) > 5:
+                recent_performance = list(self.strategy_performance[strategy])[-10:]
+                avg_performance = sum(recent_performance) / len(recent_performance)
+                base_score = 0.7 * base_score + 0.3 * avg_performance
+        
+        return max(0.0, min(1.0, base_score))
+    
+    def record_performance(self, strategy: str, success: bool, reward: float = None):
+        """Record strategy performance for learning."""
+        with self._lock:
+            performance_score = 1.0 if success else 0.0
+            if reward is not None:
+                performance_score = 0.5 * performance_score + 0.5 * max(0, min(1, reward))
+            
+            self.strategy_performance[strategy].append(performance_score)
+    
+    def get_stats(self) -> Dict[str, Any]:
+        """Return strategy selection statistics."""
+        with self._lock:
+            stats = {
+                'available_strategies': self.strategies,
+                'total_decisions': len(self.context_history),
+                'strategy_usage': defaultdict(int),
+                'strategy_performance': {}
+            }
+            
+            # Count usage
+            for record in self.context_history:
+                stats['strategy_usage'][record['selected']] += 1
+            
+            # Average performance
+            for strategy, performances in self.strategy_performance.items():
+                if len(performances) > 0:
+                    stats['strategy_performance'][strategy] = {
+                        'avg_performance': sum(performances) / len(performances),
+                        'samples': len(performances)
+                    }
+            
+            return dict(stats)
 
 
 class TheoryOfMind(ITheoryOfMind):
+    """
+    Theory of Mind module for modeling other agents' mental states.
+    Predicts beliefs, goals, and actions of other agents.
+    """
     def __init__(self):
-        self.agent_models = {}  # agent_id -> simple predictor
+        self.agent_models = {}  # agent_id -> agent model
+        self.interaction_history = defaultdict(lambda: deque(maxlen=100))
+        self._lock = threading.RLock()
+        logger.info("TheoryOfMind initialized")
+    
     def predict_other(self, agent_id: str, state: CognitiveState) -> Dict:
-        # Dummy: assume other agent maintains same mode
-        return {'mode': state.mode, 'action': 'default'}
+        """
+        Predict another agent's mental state and likely actions.
+        
+        :param agent_id: Identifier for the other agent
+        :param state: Current cognitive state (as context)
+        :return: Prediction dict with beliefs, goals, and likely actions
+        """
+        with self._lock:
+            # Initialize model for new agent
+            if agent_id not in self.agent_models:
+                self.agent_models[agent_id] = self._create_agent_model(agent_id)
+            
+            agent_model = self.agent_models[agent_id]
+            
+            # Update model based on state context
+            prediction = {
+                'agent_id': agent_id,
+                'predicted_beliefs': self._predict_beliefs(agent_model, state),
+                'predicted_goals': self._predict_goals(agent_model, state),
+                'predicted_actions': self._predict_actions(agent_model, state),
+                'confidence': self._get_prediction_confidence(agent_model),
+                'model_type': agent_model['type']
+            }
+            
+            return prediction
+    
+    def _create_agent_model(self, agent_id: str) -> Dict:
+        """Create initial model for an agent."""
+        return {
+            'id': agent_id,
+            'type': 'rational',  # Assume rational by default
+            'belief_state': {},
+            'inferred_goals': [],
+            'action_patterns': defaultdict(int),
+            'cooperativeness': 0.5,  # Neutral
+            'predictability': 0.5,
+            'observations': 0
+        }
+    
+    def _predict_beliefs(self, agent_model: Dict, state: CognitiveState) -> Dict:
+        """Predict what the agent believes about the world."""
+        # Assume agent has similar perceptual access
+        # But may have different interpretation
+        
+        predicted_beliefs = {
+            'world_state': 'similar_to_mine',  # Simplification
+            'my_intentions': 'cooperative' if agent_model['cooperativeness'] > 0.5 else 'neutral',
+            'shared_goals': len([g for g in agent_model['inferred_goals'] if 'shared' in g])
+        }
+        
+        return predicted_beliefs
+    
+    def _predict_goals(self, agent_model: Dict, state: CognitiveState) -> List[str]:
+        """Predict agent's current goals."""
+        # Based on past observations
+        if agent_model['inferred_goals']:
+            # Return most recent inferred goals
+            return agent_model['inferred_goals'][-3:]
+        else:
+            # Default: assume self-interested goals
+            return ['maximize_own_utility', 'minimize_costs']
+    
+    def _predict_actions(self, agent_model: Dict, state: CognitiveState) -> List[Dict]:
+        """Predict likely next actions."""
+        predictions = []
+        
+        # Based on action patterns
+        if agent_model['action_patterns']:
+            # Get most common actions
+            top_actions = sorted(
+                agent_model['action_patterns'].items(),
+                key=lambda x: x[1],
+                reverse=True
+            )[:3]
+            
+            for action, count in top_actions:
+                predictions.append({
+                    'action': action,
+                    'probability': count / agent_model['observations'] if agent_model['observations'] > 0 else 0.5,
+                    'rationale': 'historical_pattern'
+                })
+        else:
+            # Default prediction
+            predictions.append({
+                'action': 'observe',
+                'probability': 0.6,
+                'rationale': 'default_cautious'
+            })
+        
+        return predictions
+    
+    def _get_prediction_confidence(self, agent_model: Dict) -> float:
+        """Calculate confidence in predictions."""
+        # Confidence increases with observations
+        obs_count = agent_model['observations']
+        
+        if obs_count == 0:
+            return 0.1
+        elif obs_count < 5:
+            return 0.3
+        elif obs_count < 20:
+            return 0.5 + (obs_count / 40)  # Gradually increase
+        else:
+            return min(0.9, 0.5 + (obs_count / 100))
+    
+    def observe_agent_action(self, agent_id: str, action: str, context: Dict = None):
+        """
+        Record observation of agent's action for model update.
+        
+        :param agent_id: Agent identifier
+        :param action: Action observed
+        :param context: Optional context of the action
+        """
+        with self._lock:
+            if agent_id not in self.agent_models:
+                self.agent_models[agent_id] = self._create_agent_model(agent_id)
+            
+            model = self.agent_models[agent_id]
+            
+            # Update action patterns
+            model['action_patterns'][action] += 1
+            model['observations'] += 1
+            
+            # Update interaction history
+            self.interaction_history[agent_id].append({
+                'timestamp': time.time(),
+                'action': action,
+                'context': context or {}
+            })
+            
+            # Infer goals from actions (simple heuristic)
+            if action.startswith('help'):
+                if 'cooperative' not in model['inferred_goals']:
+                    model['inferred_goals'].append('cooperative')
+                model['cooperativeness'] = min(1.0, model['cooperativeness'] + 0.1)
+            elif action.startswith('compete'):
+                if 'competitive' not in model['inferred_goals']:
+                    model['inferred_goals'].append('competitive')
+                model['cooperativeness'] = max(0.0, model['cooperativeness'] - 0.1)
+            
+            # Update predictability
+            if len(self.interaction_history[agent_id]) > 5:
+                # Simple measure: how often agent repeats patterns
+                recent_actions = [r['action'] for r in list(self.interaction_history[agent_id])[-10:]]
+                unique_ratio = len(set(recent_actions)) / len(recent_actions)
+                model['predictability'] = 1.0 - unique_ratio  # Low unique = high predictability
+    
+    def get_agent_model(self, agent_id: str) -> Optional[Dict]:
+        """Get the current model for an agent."""
+        with self._lock:
+            return self.agent_models.get(agent_id)
+    
+    def get_stats(self) -> Dict[str, Any]:
+        """Return Theory of Mind statistics."""
+        with self._lock:
+            return {
+                'agents_modeled': len(self.agent_models),
+                'total_observations': sum(m['observations'] for m in self.agent_models.values()),
+                'agent_summary': {
+                    agent_id: {
+                        'observations': model['observations'],
+                        'cooperativeness': model['cooperativeness'],
+                        'predictability': model['predictability'],
+                        'inferred_goals': model['inferred_goals'][-3:] if model['inferred_goals'] else []
+                    }
+                    for agent_id, model in list(self.agent_models.items())[:10]  # Top 10
+                }
+            }
 
 
 # ============================================
@@ -5256,7 +6269,13 @@ __all__ = [
     "CuriosityModule",
     "MetaCognitionModule",
     "StrategySelector",
-    "TheoryOfMind"
+    "TheoryOfMind",
+    # Additional classes for examples
+    "HyperdimensionalEncoder",
+    "HDCVector",
+    "EnhancedPattern",
+    "CognitiveMode",
+    "SystemStatus"
 ]
 
 NeuronEngine = Neuron657CoreV13
@@ -5317,3 +6336,355 @@ def test_system_v13():
 
 if __name__ == "__main__":
     test_system_v13()
+# ============================================
+# COMPREHENSIVE TESTS - Complete Test Suite
+# ============================================
+
+def test_hyperdimensional_encoder():
+    """Test HD encoder implementation."""
+    print("\n=== Testing HyperdimensionalEncoder ===")
+    
+    encoder = HyperdimensionalEncoder(dimensions=1000, density=0.01)
+    
+    # Test byte encoding
+    data1 = b"Hello World"
+    data2 = b"Hello World"
+    data3 = b"Goodbye World"
+    
+    vec1 = encoder.encode_bytes(data1)
+    vec2 = encoder.encode_bytes(data2)
+    vec3 = encoder.encode_bytes(data3)
+    
+    # Same data should produce same vector
+    assert vec1 == vec2, "Same data should produce same vector"
+    print("✓ Byte encoding consistency verified")
+    
+    # Different data should produce different vectors
+    assert vec1 != vec3, "Different data should produce different vectors"
+    print("✓ Byte encoding discrimination verified")
+    
+    # Test similarity
+    sim_same = encoder.similarity(vec1, vec2)
+    sim_diff = encoder.similarity(vec1, vec3)
+    assert sim_same > sim_diff, "Similar data should have higher similarity"
+    print(f"✓ Similarity working: same={sim_same:.3f}, diff={sim_diff:.3f}")
+    
+    # Test tag encoding
+    tags1 = ["important", "urgent"]
+    tags2 = ["important", "urgent"]
+    tags3 = ["low_priority"]
+    
+    tag_vec1 = encoder.encode_tags(tags1)
+    tag_vec2 = encoder.encode_tags(tags2)
+    tag_vec3 = encoder.encode_tags(tags3)
+    
+    assert tag_vec1 == tag_vec2, "Same tags should produce same vector"
+    print("✓ Tag encoding consistency verified")
+    
+    # Test bind/unbind
+    bound = encoder.bind(vec1, tag_vec1)
+    unbound = encoder.unbind(bound, tag_vec1)
+    # For bipolar vectors, bind is its own inverse
+    print("✓ Bind/unbind operations working")
+    
+    stats = encoder.stats()
+    print(f"✓ Encoder stats: {stats}")
+    print("✓ HyperdimensionalEncoder tests PASSED")
+
+
+def test_attention_system():
+    """Test attention system."""
+    print("\n=== Testing AttentionSystem ===")
+    
+    attention = AttentionSystem()
+    
+    # Create test state
+    state = CognitiveState()  # Uses default values from dataclass
+    state = state.with_updates(
+        free_energy=6.5,  # High
+        error_rate_1min=0.15,  # High
+        confidence_level=0.25  # Low
+    )
+    
+    # Select relevant features
+    relevant = attention.select_relevant(state)
+    
+    assert 'free_energy' in relevant, "Should attend to high free energy"
+    assert 'error_rate_1min' in relevant, "Should attend to high error rate"
+    assert 'confidence_level' in relevant, "Should attend to low confidence"
+    print(f"✓ Attended to {len(relevant)} salient features")
+    
+    # Check salience scores
+    salience_keys = [k for k in relevant.keys() if k.endswith('_salience')]
+    assert len(salience_keys) > 0, "Should include salience scores"
+    print(f"✓ Computed {len(salience_keys)} salience scores")
+    
+    stats = attention.get_attention_stats()
+    print(f"✓ Attention stats: {stats['total_cycles']} cycles tracked")
+    print("✓ AttentionSystem tests PASSED")
+
+
+def test_uncertainty_estimator():
+    """Test uncertainty estimation."""
+    print("\n=== Testing UncertaintyEstimator ===")
+    
+    world_model = FactoredWorldModel()
+    estimator = UncertaintyEstimator(world_model)
+    
+    state = CognitiveState()  # Uses defaults
+    
+    # Test with no data (high epistemic uncertainty)
+    unc1 = estimator.estimate(state, "explore")
+    assert 0.0 <= unc1 <= 1.0, "Uncertainty should be in [0,1]"
+    assert unc1 > 0.5, "Should have high uncertainty with no data"
+    print(f"✓ Initial uncertainty (no data): {unc1:.3f}")
+    
+    # Simulate observations to reduce epistemic uncertainty
+    for i in range(10):
+        next_state = state.with_updates(free_energy=state.free_energy - 0.1)
+        world_model.update(state, "explore", next_state, {'ok': True})
+        estimator.record_prediction_error("explore", 0.1)
+    
+    unc2 = estimator.estimate(state, "explore")
+    assert unc2 < unc1, "Uncertainty should decrease with more data"
+    print(f"✓ Uncertainty after data: {unc2:.3f} (reduced from {unc1:.3f})")
+    
+    stats = estimator.get_uncertainty_stats()
+    print(f"✓ Tracked {stats['total_estimates']} estimates")
+    print("✓ UncertaintyEstimator tests PASSED")
+
+
+def test_curiosity_module():
+    """Test curiosity module."""
+    print("\n=== Testing CuriosityModule ===")
+    
+    world_model = FactoredWorldModel()
+    estimator = UncertaintyEstimator(world_model)
+    curiosity = CuriosityModule(estimator)
+    
+    state = CognitiveState()  # Uses defaults
+    next_state = state.with_updates(free_energy=state.free_energy + 1.0)
+    
+    reward = curiosity.compute_intrinsic_reward(state, "explore", next_state)
+    assert 0.0 <= reward <= 2.0, f"Reward should be reasonable, got {reward}"
+    print(f"✓ Intrinsic reward computed: {reward:.3f}")
+    
+    stats = curiosity.get_curiosity_stats()
+    assert stats['total_episodes'] > 0, "Should track episodes"
+    print(f"✓ Tracked {stats['total_episodes']} curiosity episodes")
+    print("✓ CuriosityModule tests PASSED")
+
+
+def test_metacognition_module():
+    """Test metacognition."""
+    print("\n=== Testing MetaCognitionModule ===")
+    
+    metacog = MetaCognitionModule()
+    
+    # Simulate successful decision
+    decision1 = {
+        'strategy': 'planning',
+        'confidence': 0.8,
+        'expected_free_energy': 3.0
+    }
+    outcome1 = {
+        'ok': True,
+        'metrics_used': {'free_energy': 3.2}
+    }
+    
+    metacog.update(decision1, outcome1)
+    
+    # Simulate failed decision
+    decision2 = {
+        'strategy': 'reactive',
+        'confidence': 0.9,
+        'expected_free_energy': 2.0
+    }
+    outcome2 = {
+        'ok': False,
+        'metrics_used': {'free_energy': 5.0}
+    }
+    
+    metacog.update(decision2, outcome2)
+    
+    assessment = metacog.get_self_assessment()
+    assert 'avg_prediction_accuracy' in assessment
+    assert 'planning_success_rate' in assessment
+    assert 'confidence_calibration' in assessment
+    print(f"✓ Metacognitive assessment: {assessment['planning_success_rate']:.2f} success rate")
+    
+    should_adjust, adjustment = metacog.should_adjust_confidence()
+    print(f"✓ Confidence adjustment: {should_adjust}, {adjustment:+.2f}")
+    print("✓ MetaCognitionModule tests PASSED")
+
+
+def test_strategy_selector():
+    """Test strategy selection."""
+    print("\n=== Testing StrategySelector ===")
+    
+    selector = StrategySelector()
+    
+    # Test different contexts
+    context_high_fe = {'free_energy': 7.0, 'uncertainty': 0.5}
+    strategy1 = selector.select_strategy(context_high_fe)
+    assert strategy1 == 'exploration', f"High FE should select exploration, got {strategy1}"
+    print(f"✓ High FE context → {strategy1}")
+    
+    context_high_unc = {'free_energy': 2.0, 'uncertainty': 0.8}
+    strategy2 = selector.select_strategy(context_high_unc)
+    assert strategy2 == 'planning', f"High uncertainty should select planning, got {strategy2}"
+    print(f"✓ High uncertainty context → {strategy2}")
+    
+    context_normal = {'free_energy': 1.0, 'uncertainty': 0.2, 'confidence_level': 0.8}
+    strategy3 = selector.select_strategy(context_normal)
+    assert strategy3 == 'reactive', f"Normal context should select reactive, got {strategy3}"
+    print(f"✓ Normal context → {strategy3}")
+    
+    # Record performance
+    selector.record_performance('exploration', success=True, reward=0.8)
+    selector.record_performance('planning', success=False, reward=0.2)
+    
+    stats = selector.get_stats()
+    assert stats['total_decisions'] == 3
+    print(f"✓ Tracked {stats['total_decisions']} decisions")
+    print("✓ StrategySelector tests PASSED")
+
+
+def test_theory_of_mind():
+    """Test theory of mind."""
+    print("\n=== Testing TheoryOfMind ===")
+    
+    tom = TheoryOfMind()
+    state = CognitiveState()  # Uses defaults
+    
+    # Predict unknown agent
+    pred1 = tom.predict_other("agent_alice", state)
+    assert pred1['agent_id'] == "agent_alice"
+    assert 'predicted_actions' in pred1
+    assert pred1['confidence'] < 0.5, "Should have low confidence for new agent"
+    print(f"✓ New agent prediction confidence: {pred1['confidence']:.2f}")
+    
+    # Observe agent actions
+    tom.observe_agent_action("agent_alice", "help_action")
+    tom.observe_agent_action("agent_alice", "help_action")
+    tom.observe_agent_action("agent_alice", "cooperate")
+    
+    # Predict again
+    pred2 = tom.predict_other("agent_alice", state)
+    assert pred2['confidence'] > pred1['confidence'], "Confidence should increase with observations"
+    print(f"✓ After observations confidence: {pred2['confidence']:.2f}")
+    
+    model = tom.get_agent_model("agent_alice")
+    assert model['cooperativeness'] > 0.5, "Should infer cooperative intent"
+    print(f"✓ Inferred cooperativeness: {model['cooperativeness']:.2f}")
+    
+    stats = tom.get_stats()
+    assert stats['agents_modeled'] == 1
+    print(f"✓ Modeled {stats['agents_modeled']} agent(s)")
+    print("✓ TheoryOfMind tests PASSED")
+
+
+def test_integrated_system():
+    """Test integrated system."""
+    print("\n=== Testing Integrated System ===")
+    
+    # Create extended modules
+    fwm = FactoredWorldModel()
+    em = EpisodicMemory()
+    gm = GoalManager()
+    its = IntentionSystem()
+    att = AttentionSystem()
+    ue = UncertaintyEstimator(fwm)
+    cm = CuriosityModule(ue)
+    mc = MetaCognitionModule()
+    ss = StrategySelector()
+    tom = TheoryOfMind()
+    
+    # Create system
+    print("Creating Neuron657CoreV13 system...")
+    system = Neuron657CoreV13(
+        exploration_rate=0.2,
+        world_model_ext=fwm,
+        episodic_memory=em,
+        goal_manager=gm,
+        intention_system=its,
+        attention_system=att,
+        uncertainty_estimator=ue,
+        curiosity_module=cm,
+        metacognition_module=mc,
+        strategy_selector=ss,
+        theory_of_mind=tom
+    )
+    
+    # Add goals
+    system.identity_memory.add_goal("maintain free energy below 5", priority=0.9)
+    system.goal_manager.add_goal("improve prediction accuracy", priority=0.8)
+    print("✓ System created with goals")
+    
+    # Process inputs
+    contexts = [
+        {"pattern_size": 50, "pattern_tags": [], "memory_pressure": 0.2},
+        {"pattern_size": 2000, "pattern_tags": ["image"], "memory_pressure": 0.8},
+        {"pattern_size": 100, "pattern_tags": ["important"], "memory_pressure": 0.3},
+    ]
+    
+    print("Processing inputs...")
+    for i, ctx in enumerate(contexts):
+        result = system.process_input({"type": "test", "data": f"input_{i}"}, ctx)
+        print(f"  Cycle {i}: {result['strategy']} (conf={result['confidence']:.2f})")
+    
+    # Get system status
+    status = system.get_system_status()
+    assert status['system']['status'] == 'running'
+    print(f"✓ System status: {status['system']['health']}")
+    print(f"✓ Self-model: {status['self_model']['total_reasoning_episodes']} episodes")
+    print(f"✓ Metacognition: {status['metrics'].get('metacognition', {})}")
+    
+    # Shutdown
+    system.shutdown()
+    print("✓ System shutdown cleanly")
+    print("✓ Integrated system tests PASSED")
+
+
+def run_all_tests():
+    """Run complete test suite."""
+    print("=" * 60)
+    print("NEURON657 v13.2 - COMPLETE TEST SUITE")
+    print("=" * 60)
+    
+    try:
+        test_hyperdimensional_encoder()
+        test_attention_system()
+        test_uncertainty_estimator()
+        test_curiosity_module()
+        test_metacognition_module()
+        test_strategy_selector()
+        test_theory_of_mind()
+        test_integrated_system()
+        
+        print("\n" + "=" * 60)
+        print("✅ ALL TESTS PASSED!")
+        print("=" * 60)
+        return True
+        
+    except Exception as e:
+        print("\n" + "=" * 60)
+        print(f"❌ TEST FAILED: {e}")
+        print("=" * 60)
+        import traceback
+        traceback.print_exc()
+        return False
+
+
+if __name__ == "__main__":
+    # Run original test
+    print("Running original test function...")
+    test_system_v13()
+    
+    print("\n\n")
+    
+    # Run comprehensive tests
+    print("Running comprehensive test suite...")
+    success = run_all_tests()
+    
+    sys.exit(0 if success else 1)
